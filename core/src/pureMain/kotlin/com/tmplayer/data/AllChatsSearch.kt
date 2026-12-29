@@ -20,13 +20,19 @@ data class AllChatsCursor(
     val chatsSearched: Int = 0,
     /**
      * The search of photos beside the two (only with a query): a photo whose caption names the
-     * title leads to its album's videos ([AlbumPosts]). It pages with the others and is not part
-     * of [done], so a query that ends the videos ends the search.
+     * title leads to its album's videos ([AlbumPosts]). It pages with the others, and [photoOpen]
+     * while it has more: only the search of every chat pages it, so the others leave that false.
      */
     val photoOffset: String = "",
     val photoDone: Boolean = false,
+    val photoOpen: Boolean = false,
+    /**
+     * The chosen chats read that have more, in the order their next page is read, each with where
+     * its searches stand.
+     */
+    val open: Map<Long, MediaCursors> = emptyMap(),
 ) {
-    val done: Boolean get() = videoDone && documentDone
+    val done: Boolean get() = videoDone && documentDone && !photoOpen && open.isEmpty()
 }
 
 /** One page of an all-chats search, already screened down to playable videos. */
@@ -40,6 +46,8 @@ data class AllChatsPage(
      * rest were read, so the page stands, and the screen says some chats were missed.
      */
     val failedChats: Int = 0,
+    /** For one chosen chat's page ([ChatRepository.searchAddedChat]): where its next one starts, null at its end. */
+    val next: MediaCursors? = null,
 )
 
 /**

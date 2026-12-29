@@ -68,6 +68,12 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
         /** The class of what plays ([com.tmplayer.data.RemedyClassKey]), null while its formats are not known. */
         fun classKey(): String?
 
+        /**
+         * [RemedyMemory.sdrKey] of the decoder playing when HDR tone mapping asks it for SDR output,
+         * else null. It may have been built without the request ([DecoderPolicy.noSdrRequest]).
+         */
+        fun sdrRequest(): String? = null
+
         /** Which renderer [error] came from, null when it is not a renderer's. */
         fun failedRenderer(error: PlaybackException): FailedRenderer?
 
@@ -167,6 +173,11 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
     private var ladder: RemedyLadder? = null
     private var key: String? = null
     private var builtPath = RemedyPath()
+    private var builtNoSdr = emptySet<String>()
+
+    /** The [Host.sdrRequest] left out of this video after silence with it, and whether no picture has proved it yet. */
+    private var sdrDropped: String? = null
+    private var sdrOnTrial = false
     private var exhausted = false
     private var decoderSwitchedByItself = false
 
@@ -201,6 +212,14 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
     private var heldUpEvidence = false
     private var cleanMs = 0L
 
+    /** The dropped frames of clean play: playing time since the last break, and each reading that dropped. */
+    private val dropCounter = DroppedFrameCounter()
+    private val recentDrops = ArrayDeque<Pair<Long, Int>>()
+    private var settledMs = 0L
+
+    /** When the last step was taken, for [viewerReported]: a press on probation is about the old path. */
+    private var hopAtMs: Long? = null
+
     /** The picture played clean on a path that changed the sound while no sound played: not one to learn. */
     private var silentWhileClean = false
     private var lastCleanMs = -1L
@@ -210,6 +229,12 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
     private var viewerStepTaken = false
     /** The last hop written to the trace with its result still "pending". */
     private var pendingHop: TraceHop? = null
+
+    /** The last hop traced as worked, said again as failed if the picture turns out not to be. */
+    private var workedHop: TraceHop? = null
+
+    /** Until then nothing ticks: the picture was just found to drop frames ([startTicking]). */
+    private var restUntilMs = -1L
     private var ticking = false
     private var codecErrors = 0
     private var later: Runnable? = null
@@ -234,6 +259,8 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
         ladder = null
         key = null
         builtPath = RemedyPath()
+        sdrDropped = null
+        sdrOnTrial = false
         exhausted = false
         replacingUntilMs = -1L
         decoderSwitchedByItself = false
@@ -245,6 +272,8 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
         codecErrors = 0
         viewerStepTaken = false
         pendingHop = null
+        workedHop = null
+        hopAtMs = null
         everSeen = false
         playing = false
         waiting = false
@@ -270,7 +299,8 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
         val path = viewerSoftware?.let { planned.copy(software = it) } ?: planned
         builtPath = path
         replacingUntilMs = -1L
-        return DecoderPolicy.of(path, known.async, host.sdk)
+        builtNoSdr = memory.noSdrRequest + listOfNotNull(sdrDropped)
+        return DecoderPolicy.of(path, known.async, host.sdk).copy(noSdrRequest = builtNoSdr)
     }
 
     /** Before the class is known: what the device list says about this device alone. */
@@ -318,6 +348,7 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
 
     /** `onRenderedFirstFrame`. */
     fun firstFrame() {
+        learnSdrSilence()
         ladder?.firstFrame()
         firstFrameWatch.firstFrame()
         seekArmed = false
@@ -340,7 +371,10 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
     fun waitingChanged(waiting: Boolean) {
         val was = this.waiting
         this.waiting = waiting
-        if (waiting) startTicking() else if (was && !playing) stopTicking()
+        if (waiting) {
+            wake()
+            startTicking()
+        } else if (was && !playing) stopTicking()
     }
 
     /** A seek asked by the viewer: the watches allow for it. */
@@ -352,6 +386,7 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
             seekArmed = true
         }
         lastCleanMs = -1L
+        wake()
         // A decoder that stalls does so after a seek most often: the frozen watch looks again for a while.
         seekWatchUntilMs = clock.now() + SEEK_WATCH_MS
         if (waiting || host.sample()?.playing == true) startTicking()
@@ -452,6 +487,7 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
     fun viewerPickedDecoder(software: Boolean, heavy: Boolean = false) {
         if (viewerSoftware == null) switchedBeforePick = decoderSwitchedByItself
         viewerSoftware = software
+        sdrOnTrial = false
         viewerSoftwareHeavy = software && heavy
         decoderSwitchedByItself = true
         later?.let(clock::cancel)
@@ -509,7 +545,14 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
     private fun startTicking() {
         if (ticking || !wanted()) return
         ticking = true
-        clock.post(TICK_MS, tick)
+        clock.post(maxOf(TICK_MS, restUntilMs - clock.now()), tick)
+    }
+
+    /** A seek or a wait: the watches look now, whatever rest was left. */
+    private fun wake() {
+        if (restUntilMs < 0) return
+        restUntilMs = -1L
+        stopTicking()
     }
 
     private fun stopTicking() {
@@ -547,6 +590,8 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
         if (blind || stuck) {
             heldUpEvidence = s.waitingForPicture
             if (heldUpEvidence) host.pictureHeldUp()
+            // Before any step: a decoder asked for SDR output is tried once more without the request.
+            if (!everSeen && !s.software && openWithoutSdrRequest()) return
             if (perform(l.onEvidence(RemedyEvidence.NoFirstFrame, facts(l.path.excluded), clock.now()), RemedyEvidence.NoFirstFrame, null)) return
         }
         val steady = s.playing && s.ready && !s.buffering && !s.hidden && s.pictureExpected
@@ -555,20 +600,38 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
         }
         // A path that changed the sound is not learned while no sound plays (a track it left unsupported).
         if (steady && !s.audioPlaying && l.path.soundChanged()) silentWhileClean = true
-        countClean(l, steady, now)
+        countClean(l, s, steady)
         // The picture off on purpose (background audio): nothing to watch until it is back ([firstFrame]).
         if ((s.playing || waiting) && !s.hidden) startTicking()
     }
 
-    /** Clean playing time on this path since its first frame; at [RemedyLadder.WORKED_MS] the class learns it. */
-    private fun countClean(l: RemedyLadder, steady: Boolean, now: Long) {
-        if (!pictureSeen || !steady) {
+    /**
+     * Clean playing time on this path since its first frame; at [RemedyLadder.WORKED_MS] the class
+     * learns it. Frames that keep dropping ([struggles]) are not clean play: the count starts again
+     * and a step still waiting for its result failed. Time above normal speed counts neither way.
+     */
+    private fun countClean(l: RemedyLadder, s: Sample, steady: Boolean) {
+        if (!pictureSeen || !steady || s.speed > StutterVerdict.NORMAL_SPEED_MAX) {
             lastCleanMs = -1L
             return
         }
-        val step = if (lastCleanMs < 0) 0L else now - lastCleanMs
-        if (step in 1..FrozenOutputWatch.MAX_GAP_MS) cleanMs += step
-        lastCleanMs = now
+        val step = if (lastCleanMs < 0) 0L else s.nowMs - lastCleanMs
+        lastCleanMs = s.nowMs
+        val dropped = s.dropped.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        // The first reading after a break (start, seek, pause, wait, background): nothing to compare.
+        if (step !in 1..FrozenOutputWatch.MAX_GAP_MS) {
+            dropCounter.reset(dropped)
+            recentDrops.clear()
+            settledMs = 0L
+            return
+        }
+        cleanMs += step
+        if (struggles(dropCounter.since(dropped), step)) {
+            notWorking()
+            // The verdict is in: a picture that goes on dropping costs no tick a second for a while.
+            restUntilMs = clock.now() + STRUGGLE_REST_MS
+            return
+        }
         if (cleanMs >= RemedyLadder.STABLE_MS) traceResult(TraceHop.WORKED)
         if (!l.played(cleanMs)) return
         proven = true
@@ -581,6 +644,59 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
         memory = memory.worked(k, taught, host.today())
         host.saveMemory(memory)
         host.log("Remedy: class $k played ${RemedyLadder.WORKED_MS / 1000} s clean on ${taught.joinToString(",") { it.code }.ifEmpty { "default" }}")
+    }
+
+    /**
+     * Whether the picture keeps dropping frames: the "this device struggles" rate
+     * ([StutterVerdict.raisesHint]) over [StutterVerdict.HINT_WINDOW_MS], in at least
+     * [DROPPING_READINGS] readings, so one short burst is not a struggle. Drops in the first
+     * [SETTLE_MS] after a break are the break's own.
+     */
+    private fun struggles(dropped: Int, step: Long): Boolean {
+        if (settledMs < SETTLE_MS) {
+            settledMs += step
+            return false
+        }
+        if (dropped > 0) recentDrops.addLast(cleanMs to dropped)
+        while (recentDrops.isNotEmpty() && cleanMs - recentDrops.first().first >= StutterVerdict.HINT_WINDOW_MS) recentDrops.removeFirst()
+        return recentDrops.size >= DROPPING_READINGS &&
+            StutterVerdict.raisesHint(recentDrops.sumOf { it.second }, StutterVerdict.HINT_WINDOW_MS, 1.0)
+    }
+
+    /** The path in hand does not play well: a pending step failed, and the clean time starts again. */
+    private fun notWorking() {
+        traceResult(TraceHop.FAILED)
+        workedHop?.let { host.traceHop(it.copy(result = TraceHop.FAILED)) }
+        workedHop = null
+        cleanMs = 0L
+        recentDrops.clear()
+    }
+
+    /**
+     * The same path again without the SDR request, once per video and not a hop: some decoders
+     * (c2.qti.av1.decoder) give no frame and no error when asked. The setting is not changed.
+     */
+    private fun openWithoutSdrRequest(): Boolean {
+        if (sdrDropped != null) return false
+        val wanted = host.sdrRequest()?.takeIf { it !in builtNoSdr } ?: return false
+        sdrDropped = wanted
+        rearm()
+        replacing()
+        if (!host.reopen()) {
+            replacingUntilMs = -1L
+            return false
+        }
+        sdrOnTrial = true
+        host.log("Remedy: no picture with an SDR request, opening again without it ($wanted)")
+        return true
+    }
+
+    /** A picture from the open without the request: that decoder and codec are not asked again. */
+    private fun learnSdrSilence() {
+        val trial = sdrDropped?.takeIf { sdrOnTrial && it in builtNoSdr } ?: return
+        sdrOnTrial = false
+        memory = memory.refusedSdr(trial, host.today())
+        host.saveMemory(memory)
     }
 
     /** Carries out [action]; true when the evidence was dealt with here. */
@@ -616,8 +732,11 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
         }
         // The step before this one, if it was still on probation, did not hold: the trace says so.
         traceResult(TraceHop.FAILED)
+        hopAtMs = clock.now()
+        sdrOnTrial = false
         val traced = TraceHop(System.currentTimeMillis(), hop.evidence.name, hop.replaced?.code ?: "default", hop.remedy.code)
         pendingHop = traced
+        workedHop = null
         host.traceHop(traced)
         host.traceFacts(SessionFacts.ladder(k, l.taken, l.visited.size, l.hops.size))
         host.log(
@@ -669,6 +788,7 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
     private fun traceResult(result: String) {
         val pending = pendingHop ?: return
         pendingHop = null
+        if (result == TraceHop.WORKED) workedHop = pending
         host.traceHop(pending.copy(result = result))
     }
 
@@ -689,6 +809,9 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
         if (report == ViewerReport.Stutter) {
             memory = memory.stuttered(k, host.today())
             host.saveMemory(memory)
+            // Still stuttering on a step past its probation: that step did not work.
+            val onProbation = hopAtMs?.let { clock.now() - it < RemedyLadder.PROBATION_MS } == true
+            if (!onProbation) notWorking()
         }
         if (viewerStepTaken || exhausted || host.engineRunning().engine != PlayerEngine.ExoPlayer) return ViewerOutcome.Recorded
         val action = l.onEvidence(report.evidence, facts(l.path.excluded), clock.now())
@@ -757,6 +880,8 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
         seekArmed = false
         pictureSeen = false
         cleanMs = 0L
+        recentDrops.clear()
+        restUntilMs = -1L
         silentWhileClean = false
         lastCleanMs = -1L
         proven = false
@@ -767,6 +892,15 @@ class RemedyRunner(private val host: Host, private val clock: Clock) {
 
     companion object {
         const val TICK_MS = 1_000L
+
+        /** Playing time after a break in which dropped frames are not judged. */
+        private const val SETTLE_MS = 1_500L
+
+        /** Readings ([TICK_MS] apart) with a drop before the rate is a struggle and not a burst. */
+        private const val DROPPING_READINGS = 4
+
+        /** How long the tick rests after a picture was found to drop frames. */
+        const val STRUGGLE_REST_MS = 30_000L
 
         /** How long after a seek a proven path is watched for a stall. */
         const val SEEK_WATCH_MS = 15_000L

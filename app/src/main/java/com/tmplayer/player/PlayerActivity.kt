@@ -5891,6 +5891,11 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
     // a stutter with these lines in the log is an output buffer problem, one without them is
     // the download. Attached per session so a warm-pooled player never retains an old activity.
     private val exoAnalyticsListener = object : AnalyticsListener {
+        private val clockJumps = SoundClockJumps()
+
+        override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) =
+            clockJumps.heard(audioSinkError)
+
         // Every time the output opens (a new video, another audio track, a rebuilt sound):
         // is it a bitstream the boost cannot reach? (WP-24)
         override fun onAudioTrackInitialized(
@@ -6150,7 +6155,7 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
                 val stock = super.getCodecAdapterFactory()
                 val masked = if (maskHdr10Plus) Hdr10PlusMaskingCodecAdapterFactory(stock) else stock
                 // HDR tone mapping and Video range (HX114): nothing changes while both are Automatic.
-                val inner = PictureColourCodecAdapterFactory(masked, spec.pictureTone, spec.pictureRange)
+                val inner = PictureColourCodecAdapterFactory(masked, spec.pictureTone, spec.pictureRange, spec.policy.noSdrRequest)
                 // The codec's output format (colour standard, transfer, range, crop) for the trace (RL12).
                 return OutputFactsCodecAdapterFactory(inner) { facts -> binding.host?.onCodecOutputFacts(facts) }
             }
@@ -6372,18 +6377,20 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
         val trackSelector = DefaultTrackSelector(appContext)
         val extractors = DolbyVisionBaseLayer(
             appContext,
-            com.tmplayer.player.demux.FfmpegExtractors(
-                CuelessMatroskaSeek(
-                    MatroskaWebVtt(
-                        DefaultExtractorsFactory()
-                            .setConstantBitrateSeekingEnabled(true)
-                            .setTsExtractorFlags(
-                                androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
-                                    androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES,
-                            )
-                            .setTsExtractorTimestampSearchBytes(TS_TIMESTAMP_SEARCH_BYTES),
+            Eac3Frames(
+                com.tmplayer.player.demux.FfmpegExtractors(
+                    CuelessMatroskaSeek(
+                        MatroskaWebVtt(
+                            DefaultExtractorsFactory()
+                                .setConstantBitrateSeekingEnabled(true)
+                                .setTsExtractorFlags(
+                                    androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
+                                        androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES,
+                                )
+                                .setTsExtractorTimestampSearchBytes(TS_TIMESTAMP_SEARCH_BYTES),
+                        ),
+                        durationHintUs = { binding.host?.durationHintUs() ?: C.TIME_UNSET },
                     ),
-                    durationHintUs = { binding.host?.durationHintUs() ?: C.TIME_UNSET },
                 ),
             ),
         )
@@ -12921,6 +12928,8 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
             memoryTight = com.tmplayer.data.LowEndProbe.isMemoryTight(this@PlayerActivity),
         )
         override fun classKey() = RemedyFacts.classKey(player, mediaMime.ifBlank { mediaFileName })
+        override fun sdrRequest() =
+            if (PictureColour.requestsSdr(pictureTone, sdk)) RemedyFacts.sdrKey(player, watchDecoder) else null
         override fun failedRenderer(error: PlaybackException) = RemedyFacts.failedRenderer(player, error)
         override fun engineInput() = engineInput?.takeIf { engineSwitchOnError && vlcCanTake() && stereo == Stereo3d.OFF }
         override fun engineRunning() = if (sideEngine != null) {

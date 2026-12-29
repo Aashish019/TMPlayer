@@ -1,6 +1,7 @@
 package com.tmplayer.player
 
 import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -79,6 +80,10 @@ class RemedyRunnerTest {
         var pictureExpected = true
         var positionMs = 0L
         var rendered = 0L
+        /** The decoder's running total of dropped frames, and how fast it grows while playing. */
+        var dropped = 0L
+        var dropsPerSecond = 0
+        var speed = 1f
         var otherDecoder = true
         var softwareTakes = true
         var audioSoftwareTakes = true
@@ -90,6 +95,8 @@ class RemedyRunnerTest {
         var autoSwitch = true
         var engineInput: EngineInput? = null
         var engine = EngineDecision(PlayerEngine.ExoPlayer, EngineReason.Default)
+        /** The key of the decoder asked for SDR output, null when it is not asked. */
+        var sdrAsked: String? = null
         var key: String? = "amlogic1/28/hevc:10:1080:30/2/mkv/eac3"
         val reopened = mutableListOf<DecoderPolicy>()
         val engines = mutableListOf<EngineDecision>()
@@ -111,6 +118,7 @@ class RemedyRunnerTest {
             if (playing && ready) {
                 positionMs += step
                 if (frames) rendered += step / 40
+                dropped += step * dropsPerSecond / 1000
             }
             if (buffering && decoding) decoded += step / 40
             return RemedyRunner.Sample(
@@ -119,9 +127,9 @@ class RemedyRunnerTest {
                 buffering = buffering,
                 playing = playing && ready,
                 positionMs = positionMs,
-                speed = 1f,
+                speed = speed,
                 rendered = rendered,
-                dropped = 0,
+                dropped = dropped,
                 skipped = 0,
                 audioPlaying = playing && ready && soundPlays,
                 pictureExpected = pictureExpected,
@@ -145,6 +153,7 @@ class RemedyRunnerTest {
 
         override fun deviceDecodesAudio(format: Format?) = deviceDecodes
         override fun classKey() = key
+        override fun sdrRequest() = sdrAsked
         override fun failedRenderer(error: PlaybackException): RemedyRunner.FailedRenderer? {
             val format = (error as? ExoPlaybackException)?.rendererFormat ?: return null
             val type = if (MimeTypes.isVideo(format.sampleMimeType)) C.TRACK_TYPE_VIDEO else C.TRACK_TYPE_AUDIO
@@ -376,6 +385,108 @@ class RemedyRunnerTest {
         clock.advance(heldUp)
         assertEquals(1, player.reopened.size)
         assertEquals(setOf("OMX.amlogic.hevc.decoder.awesome2"), player.reopened.single().excluded)
+    }
+
+    private val av1Sdr = RemedyMemory.sdrKey("c2.qti.av1.decoder", MimeTypes.VIDEO_AV1, "sdr")
+
+    @Test
+    fun whatAnSdrVideoTaughtNeverCarriesToAnHdrOne() {
+        fun key(transfer: Int?): String {
+            val format = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_AV1)
+            if (transfer != null) format.setColorInfo(ColorInfo.Builder().setColorTransfer(transfer).build())
+            return PictureColourCodec.sdrKey("c2.qti.av1.decoder", format.build())
+        }
+        assertEquals("a file that declares no transfer is the SDR one", av1Sdr, key(null))
+        assertEquals(av1Sdr, key(C.COLOR_TRANSFER_SDR))
+        assertEquals(3, setOf(av1Sdr, key(C.COLOR_TRANSFER_ST2084), key(C.COLOR_TRANSFER_HLG)).size)
+    }
+
+    @Test
+    fun aDecoderSilentWithAnSdrRequestIsFirstOpenedWithoutItAndRemembered() {
+        player.sdrAsked = av1Sdr
+        openSilent()
+        clock.advance(heldUp)
+        val again = player.reopened.single()
+        assertEquals(setOf(av1Sdr), again.noSdrRequest)
+        assertTrue("the same decoder", again.excluded.isEmpty())
+        assertTrue("nothing on screen", player.said.isEmpty())
+        assertTrue(runner.current!!.hops.isEmpty())
+        assertTrue("not learned before a picture", player.saved?.noSdrRequest.orEmpty().isEmpty())
+        player.frames = true
+        play()
+        assertEquals(setOf(av1Sdr), player.saved!!.noSdrRequest)
+    }
+
+    @Test
+    fun soundWithNoPictureAndAnSdrRequestIsOpenedWithoutItToo() {
+        player.sdrAsked = av1Sdr
+        player.frames = false
+        open()
+        clock.advance(FirstFrameWatch.HARDWARE_MS + 1_500)
+        assertEquals(setOf(av1Sdr), player.reopened.single().noSdrRequest)
+    }
+
+    @Test
+    fun stillSilentWithoutTheRequestTakesTheUsualStepAndLearnsNothingAboutIt() {
+        player.sdrAsked = av1Sdr
+        openSilent()
+        clock.advance(heldUp)
+        stall()
+        clock.advance(heldUp)
+        assertEquals("one open without the request, then the ladder", 2, player.reopened.size)
+        assertEquals(setOf("OMX.amlogic.hevc.decoder.awesome2"), player.reopened.last().excluded)
+        player.frames = true
+        play()
+        assertTrue(player.saved!!.noSdrRequest.isEmpty())
+    }
+
+    @Test
+    fun aPictureThatArrivesLateButInTimeKeepsTheRequest() {
+        player.sdrAsked = av1Sdr
+        openSilent()
+        clock.advance(FirstFrameWatch.HELD_UP_MS - 2_000)
+        player.frames = true
+        player.buffering = false
+        play()
+        clock.advance(60_000)
+        assertTrue(player.reopened.isEmpty())
+        assertTrue(player.saved?.noSdrRequest.orEmpty().isEmpty())
+    }
+
+    @Test
+    fun aRememberedDecoderIsNotAskedAgain() {
+        player.sdrAsked = av1Sdr
+        player.frames = false
+        runner.newVideo(KnownRemedies(), active = true)
+        runner.memoryLoaded(RemedyMemory.Empty.refusedSdr(av1Sdr, 20_400))
+        assertEquals(setOf(av1Sdr), runner.policyForBuild().noSdrRequest)
+        runner.tracksKnown()
+        stall()
+        clock.advance(heldUp)
+        assertEquals("silent all the same: the usual step at once", setOf("OMX.amlogic.hevc.decoder.awesome2"), player.reopened.single().excluded)
+    }
+
+    @Test
+    fun soundAloneWithTheSettingOnIsNeverOpenedAgain() {
+        player.sdrAsked = av1Sdr
+        player.pictureExpected = false
+        openSilent()
+        clock.advance(60_000)
+        assertTrue(player.reopened.isEmpty())
+    }
+
+    @Test
+    fun pausedOrInTheBackgroundTheRequestIsNotJudged() {
+        player.sdrAsked = av1Sdr
+        openSilent()
+        player.playing = false
+        runner.waitingChanged(false)
+        clock.advance(60_000)
+        assertTrue(player.reopened.isEmpty())
+        player.hidden = true
+        stall()
+        clock.advance(60_000)
+        assertTrue(player.reopened.isEmpty())
     }
 
     @Test
@@ -744,6 +855,189 @@ class RemedyRunnerTest {
         clock.advance(RemedyLadder.STABLE_MS + 3_000)
         assertEquals(listOf(TraceHop.PENDING, TraceHop.WORKED), player.traced.map { it.result })
         assertTrue(player.traced[0].sameStep(player.traced[1]))
+    }
+
+    /** The viewer's stutter step, playing: its result is still pending. */
+    private fun openOnAStep() {
+        open()
+        runner.viewerReported(RemedyRunner.ViewerReport.Stutter)
+        play()
+    }
+
+    private fun results() = player.traced.map { it.result }
+
+    private fun worked() = player.saved!!.records.values.single().working
+
+    @Test
+    fun framesThatKeepDroppingAfterTheStepAreNotWorked() {
+        openOnAStep()
+        player.dropsPerSecond = 9
+        clock.advance(15_000)
+        assertEquals(listOf(TraceHop.PENDING, TraceHop.FAILED), results())
+        clock.advance(RemedyLadder.WORKED_MS)
+        assertEquals(listOf(TraceHop.PENDING, TraceHop.FAILED), results())
+        assertTrue("the class does not learn a step that drops frames", worked().isEmpty())
+        assertEquals("nothing moves by itself", 1, player.reopened.size)
+        assertTrue(player.sheets.isEmpty())
+    }
+
+    @Test
+    fun aSlowerSteadyDropRateIsNeverLearnedEither() {
+        openOnAStep()
+        player.dropsPerSecond = 4
+        clock.advance(3 * RemedyLadder.WORKED_MS)
+        assertTrue(worked().isEmpty())
+    }
+
+    @Test
+    fun aSecondReportFromTheViewerMeansTheStepFailed() {
+        openOnAStep()
+        clock.advance(5_000)
+        assertEquals(RemedyRunner.ViewerOutcome.Recorded, runner.viewerReported(RemedyRunner.ViewerReport.Stutter))
+        assertEquals(listOf(TraceHop.PENDING, TraceHop.FAILED), results())
+        clock.advance(RemedyLadder.WORKED_MS - 2_000)
+        assertEquals(listOf(TraceHop.PENDING, TraceHop.FAILED), results())
+        assertTrue("the clean minute starts again at the complaint", worked().isEmpty())
+        assertEquals(1, player.reopened.size)
+    }
+
+    @Test
+    fun aSecondPressWithinProbationIsStillAboutTheOldPath() {
+        openOnAStep()
+        runner.viewerReported(RemedyRunner.ViewerReport.Stutter)
+        clock.advance(RemedyLadder.STABLE_MS + 3_000)
+        assertEquals(listOf(TraceHop.PENDING, TraceHop.WORKED), results())
+    }
+
+    @Test
+    fun aReportAfterTheStepWasTracedWorkedCorrectsTheTrace() {
+        openOnAStep()
+        clock.advance(RemedyLadder.STABLE_MS + 3_000)
+        runner.viewerReported(RemedyRunner.ViewerReport.Stutter)
+        runner.viewerReported(RemedyRunner.ViewerReport.Stutter)
+        assertEquals(listOf(TraceHop.PENDING, TraceHop.WORKED, TraceHop.FAILED), results())
+        assertTrue(player.traced.last().sameStep(player.traced.first()))
+    }
+
+    @Test
+    fun onceFoundStrugglingTheTickRestsAndASeekWakesIt() {
+        openOnAStep()
+        player.dropsPerSecond = 9
+        clock.advance(10_000)
+        assertTrue("no tick a second", clock.tasks.single().first - clock.nowMs > 10 * RemedyRunner.TICK_MS)
+        runner.seeked()
+        assertEquals(RemedyRunner.TICK_MS, clock.tasks.single().first - clock.nowMs)
+    }
+
+    @Test
+    fun aPictureThatRecoversAfterTheRestIsLearned() {
+        openOnAStep()
+        player.dropsPerSecond = 9
+        clock.advance(10_000)
+        player.dropsPerSecond = 0
+        clock.advance(2 * RemedyLadder.WORKED_MS)
+        assertTrue(worked().isNotEmpty())
+        assertTrue(clock.tasks.isEmpty())
+    }
+
+    @Test
+    fun aHealthyStepIsWorkedAndLearnedInTheSameTime() {
+        openOnAStep()
+        clock.advance(RemedyLadder.WORKED_MS + 2_000)
+        assertEquals(listOf(TraceHop.PENDING, TraceHop.WORKED), results())
+        assertTrue(worked().isNotEmpty())
+        assertTrue("no tick after it is proven", clock.tasks.isEmpty())
+        assertEquals(1, player.reopened.size)
+    }
+
+    @Test
+    fun aShortStutterDoesNotFailAStep() {
+        openOnAStep()
+        clock.advance(4_000)
+        player.dropsPerSecond = 40
+        clock.advance(2_000)
+        player.dropsPerSecond = 0
+        clock.advance(RemedyLadder.WORKED_MS)
+        assertEquals(listOf(TraceHop.PENDING, TraceHop.WORKED), results())
+        assertTrue(worked().isNotEmpty())
+        assertEquals(1, player.reopened.size)
+    }
+
+    @Test
+    fun dropsAsThePathStartsDoNotCount() {
+        openOnAStep()
+        player.dropsPerSecond = 40
+        clock.advance(1_000)
+        player.dropsPerSecond = 0
+        clock.advance(RemedyLadder.STABLE_MS + 3_000)
+        assertEquals(listOf(TraceHop.PENDING, TraceHop.WORKED), results())
+    }
+
+    /** [interrupt] leaves playback, drops a heap of frames, comes back and drops more while settling. */
+    private fun aBreakIsNotJudged(interrupt: () -> Unit, comeBack: () -> Unit) {
+        openOnAStep()
+        clock.advance(5_000)
+        interrupt()
+        player.dropped += 200
+        clock.advance(20_000)
+        comeBack()
+        player.dropped += 200
+        clock.advance(RemedyLadder.WORKED_MS + 2_000)
+        assertEquals(listOf(TraceHop.PENDING, TraceHop.WORKED), results())
+        assertTrue(worked().isNotEmpty())
+        assertEquals(1, player.reopened.size)
+    }
+
+    @Test
+    fun framesDroppedAroundASeekAreNotHeldAgainstTheStep() =
+        aBreakIsNotJudged({ runner.seeked() }, { })
+
+    @Test
+    fun framesDroppedAroundAPauseAreNotHeldAgainstTheStep() = aBreakIsNotJudged(
+        { player.playing = false; runner.playingChanged(false) },
+        { player.playing = true; runner.playingChanged(true) },
+    )
+
+    @Test
+    fun framesDroppedInTheBackgroundAreNotHeldAgainstTheStep() = aBreakIsNotJudged(
+        { player.hidden = true },
+        { player.hidden = false; runner.firstFrame() },
+    )
+
+    @Test
+    fun framesDroppedAroundABufferWaitAreNotHeldAgainstTheStep() = aBreakIsNotJudged(
+        { player.ready = false; player.buffering = true },
+        { player.ready = true; player.buffering = false; runner.playingChanged(true) },
+    )
+
+    @Test
+    fun framesDroppedAtDoubleSpeedSayNothing() {
+        openOnAStep()
+        player.speed = 2f
+        player.dropsPerSecond = 30
+        clock.advance(30_000)
+        assertEquals("time at 2x counts neither way", listOf(TraceHop.PENDING), results())
+        player.speed = 1f
+        player.dropsPerSecond = 0
+        clock.advance(RemedyLadder.STABLE_MS + 3_000)
+        assertEquals(listOf(TraceHop.PENDING, TraceHop.WORKED), results())
+    }
+
+    @Test
+    fun theLastStepThatStillDropsIsFailedWithNoMoreHopsAndNoSheet() {
+        open()
+        assertTrue(runner.onPlayerError(decoderError(PlaybackException.ERROR_CODE_DECODER_INIT_FAILED)))
+        play()
+        clock.advance(RemedyLadder.PROBATION_MS + 500)
+        assertTrue(runner.onPlayerError(decoderError(PlaybackException.ERROR_CODE_DECODING_FAILED)))
+        play()
+        player.dropsPerSecond = 12
+        clock.advance(2 * RemedyLadder.WORKED_MS)
+        assertEquals(TraceHop.FAILED, results().last())
+        assertFalse(TraceHop.WORKED in results())
+        assertEquals(2, player.reopened.size)
+        assertTrue(player.sheets.isEmpty())
+        assertTrue(worked().isEmpty())
     }
 
     @Test

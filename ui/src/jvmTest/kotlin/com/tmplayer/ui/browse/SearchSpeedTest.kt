@@ -1,5 +1,6 @@
 package com.tmplayer.ui.browse
 
+import androidx.lifecycle.viewModelScope
 import com.tmplayer.data.AddedChat
 import com.tmplayer.data.AddedChatsSearch
 import com.tmplayer.data.AddedChoice
@@ -8,6 +9,7 @@ import com.tmplayer.data.AllChatsCursor
 import com.tmplayer.data.AllChatsPage
 import com.tmplayer.data.AllChatsSearch
 import com.tmplayer.data.ChatGate
+import com.tmplayer.data.MediaCursors
 import com.tmplayer.data.MediaItem
 import com.tmplayer.data.QueryCache
 import com.tmplayer.data.SearchFilters
@@ -17,6 +19,7 @@ import com.tmplayer.online.PosterChoices
 import com.tmplayer.online.WhereToWatch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -44,12 +47,18 @@ class SearchSpeedTest {
 
     private val dispatcher = StandardTestDispatcher()
 
+    /** Closed at the end: an open search goes on listening for the lock into the next class. */
+    private val opened = mutableListOf<GlobalSearchViewModel>()
+
     @Before fun setUp() {
         Dispatchers.setMain(dispatcher)
         ChatGate.set(null)
     }
 
-    @After fun tearDown() = Dispatchers.resetMain()
+    @After fun tearDown() {
+        opened.forEach { it.viewModelScope.cancel() }
+        Dispatchers.resetMain()
+    }
 
     /** A file name answering "harbour" that is a video of its own for every chat, never a copy of another's. */
     private fun distinct(chat: Long): String = "Harbour.${NAMES[(chat % NAMES.size).toInt()]}.${1990 + chat}.mkv"
@@ -95,7 +104,7 @@ class SearchSpeedTest {
             if (offline) throw VideoSearchSource.Offline()
         }
 
-        override suspend fun chatPage(query: String, chatId: Long, filters: SearchFilters): AllChatsPage? {
+        override suspend fun chatPage(query: String, chatId: Long, filters: SearchFilters, from: MediaCursors): AllChatsPage? {
             log += Triple(query, chatId, clock())
             val attempt = attempts.merge(chatId, 1, Int::plus) ?: 1
             delay(latency(chatId, query))
@@ -559,7 +568,7 @@ class SearchSpeedTest {
     fun `suggestions come from loaded titles and recent searches as you type, five at most, nothing asked`() = runTest(dispatcher) {
         val known = (1L..12L).map { video(1, it, "Harbour.${NAMES[(it % NAMES.size).toInt()]}.${2000 + it}.mkv") }
         val source = timed(Timed(1) { _, _ -> emptyList() })
-        val model = GlobalSearchViewModel(source, known = { known }, work = dispatcher, settleMs = SETTLE, choice = picked(1))
+        val model = GlobalSearchViewModel(source, known = { known }, work = dispatcher, settleMs = SETTLE, choice = picked(1)).also { opened += it }
         model.recentSearches = listOf("harbour rain extended")
         model.type("harbo")
         step()
@@ -636,7 +645,7 @@ class SearchSpeedTest {
             },
         )
         val recent = listOf(video(1, 1, "Leo.2023.720p.mkv"))
-        val model = GlobalSearchViewModel(source, known = { recent }, work = dispatcher, settleMs = SETTLE, choice = picked(18))
+        val model = GlobalSearchViewModel(source, known = { recent }, work = dispatcher, settleMs = SETTLE, choice = picked(18)).also { opened += it }
         for (text in listOf("l", "le", "leo")) {
             model.type(text)
             repeat(30) { step() }
